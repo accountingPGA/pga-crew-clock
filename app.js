@@ -1,4 +1,4 @@
-const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120-ui1";
+const APP_REVISION_V30 = "pga-crew-clock-v30-retirement-candidate-20261125-r1";
 /* Crew Clock V30: durable, immutable outbox. No authentication credentials stored here. */
 (function (root) {
   "use strict";
@@ -100,7 +100,7 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120
           if (existing) {
             if (stable(existing.immutable) !== stable(immutable)) {
               tx.objectStore("conflicts").put({ key: `${this.store}:${key}:${this.now()}:${Math.random()}`, store: this.store, entryKey: key, shift: clone(shift), immutable, capturedAt: this.now() });
-              existing.status = "attention";
+              existing.status = Outbox.administrativelyRetired(existing) ? "retired" : "attention";
               existing.blocked = true;
               existing.error = "Conflicting records for the same session. Original and alternate records preserved; office review required.";
               entries.put(existing);
@@ -113,7 +113,7 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120
             entries.getAll().onsuccess = event => {
               const starts = event.target.result;
               tx.objectStore("entries").getAll().onsuccess = completed => {
-                if (starts.some(r => !Outbox.administrativelyCleared(r) && r.shift.worker === shift.worker && !completed.target.result.some(end => end.shift.worker === shift.worker && end.shift.id === r.shift.id))) {
+                if (starts.some(r => !Outbox.administrativelyCleared(r) && !Outbox.administrativelyRetired(r) && r.shift.worker === shift.worker && !completed.target.result.some(end => end.shift.worker === shift.worker && end.shift.id === r.shift.id))) {
                   done({blocked:true,error:"Another clock-in is active on this device. Reopen that shift; no additional clock-in was recorded."});
                   return;
                 }
@@ -123,7 +123,7 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120
           } else { entries.put(entry);done(entry); }
         };
       });
-      if (result.blocked) throw new Error(result.error);
+      if (result.blocked && !Outbox.administrativelyRetired(result)) throw new Error(result.error);
       return result;
     }
     async claim(worker, manual = false, excluded = new Set(), reconcileAttention = false, phase = "all") {
@@ -217,7 +217,24 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120
       catch { return false; }
     }
     static startResolved(entry) {
-      return entry?.status === "saved" || Outbox.administrativelyCleared(entry);
+      return entry?.status === "saved" || Outbox.administrativelyCleared(entry) || Outbox.administrativelyRetired(entry);
+    }
+    static verifyRetirement(proof, immutable, store) {
+      const p = store === "scheduleReports" ? immutable?.report : immutable?.payload;
+      if (proof?.version !== 1 || proof.type !== "administrativeRetirement" || proof.status !== "Retired" ||
+          proof.store !== store || !p || proof.worker !== (p.worker || p.reportedBy) || proof.date !== p.date ||
+          proof.policy?.version !== 1 || proof.policy.worker !== proof.worker || !proof.policy.actor ||
+          !proof.policy.reason || !proof.policy.activatedAt || !proof.policy.policyId ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(proof.policy.cutoff || "") || proof.date > proof.policy.cutoff ||
+          !proof.evidenceId?.startsWith(proof.policy.policyId+":") || stable(proof.immutable) !== stable(immutable)) {
+        throw Object.assign(new Error("Retirement acknowledgment does not match the retained original. No record discarded."),{needsAttention:true});
+      }
+      return proof;
+    }
+    static administrativelyRetired(entry) {
+      if (!entry?.administrativeRetirement) return false;
+      try { Outbox.verifyRetirement(entry.administrativeRetirement,entry.immutable,entry.administrativeRetirement.store); return true; }
+      catch { return false; }
     }
     static verifyCoverage(data, report) {
       const proof = data?.coverage;
@@ -251,14 +268,18 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120
       }
       const fallback = {status:entry.status === "attention" ? "attention" : "queued",attempts:entry.attempts||0,nextAttempt:entry.nextAttempt||0,error:entry.error||""};
       const cleanupVerified = confirmed && entry.cleanupProof?.submissionId === entry.receipt.submissionId && entry.cleanupProof?.ok === true;
-      return {
+      const components = {
         attendance: {...fallback,...recorded.attendance,status:confirmed ? "saved" : recorded.attendance?.status === "attention" || entry.receipt || entry.status === "saved" ? "attention" : fallback.status},
         cleanup: {attempts:0,nextAttempt:0,error:"",...recorded.cleanup,status:cleanupVerified || legacySaved ? "saved" : recorded.cleanup?.status === "attention" ? "attention" : "queued"},
         schedule: {...(confirmed ? fallback : {attempts:0,nextAttempt:0,error:""}),...recorded.schedule,status:!required ? "notRequired" : scheduleVerified || legacySaved ? "saved" : recorded.schedule?.status === "attention" || confirmed && !recorded.schedule && entry.status === "attention" ? "attention" : "queued"}
       };
+      if (Outbox.administrativelyRetired(entry)) Object.values(components).forEach(c => {
+        if (!["saved","notRequired"].includes(c.status)) Object.assign(c,{status:"retired",nextAttempt:0,error:"Administratively retired; original retained. No new attendance or schedule created."});
+      });
+      return components;
     }
     static nextComponent(entry, phase = "all") {
-      if (Outbox.administrativelyCleared(entry)) return null;
+      if (Outbox.administrativelyCleared(entry) || Outbox.administrativelyRetired(entry)) return null;
       const c = Outbox.components(entry);
       if (c.attendance.status !== "saved") return ["all","attendance"].includes(phase) ? "attendance" : null;
       if (c.cleanup.status !== "saved") return ["all","auxiliary","cleanup"].includes(phase) ? "cleanup" : null;
@@ -266,7 +287,7 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-sync-reliability-candidate-20261120
       return null;
     }
     static progressionConfirmed(entry) {
-      return Outbox.administrativelyCleared(entry) || Outbox.attendanceConfirmed(entry) && Outbox.components(entry).cleanup.status === "saved";
+      return Outbox.administrativelyCleared(entry) || Outbox.administrativelyRetired(entry) || Outbox.attendanceConfirmed(entry) && Outbox.components(entry).cleanup.status === "saved";
     }
     async checkpoint(entry, patch) {
       return this.transaction([this.store], "readwrite", (tx, done) => {
@@ -1137,7 +1158,7 @@ function currentActiveShift() {
 }
 
 function completedRowsFor(worker = currentWorker()) {
-  return state.shifts.filter((shift) => shift.worker === worker && (localDateKey(new Date(shift.start)) === todayKey() || shift.syncStatus !== "saved" || shift.recoveryPending));
+  return state.shifts.filter((shift) => shift.worker === worker && (localDateKey(new Date(shift.start)) === todayKey() || !shift.administrativelyRetired && shift.syncStatus !== "saved" || shift.recoveryPending));
 }
 
 function activeShiftFor(worker) {
@@ -2192,7 +2213,7 @@ function myHoursRowsForDisplay() {
     byDate[row.date] = summary;
   });
 
-  state.shifts.filter(s => s.worker === currentWorker() && !s.administrativelyCleared && s.syncStatus !== "saved" && dateWithinPeriod(localDateKey(new Date(s.start)), period)).forEach(s => {
+  state.shifts.filter(s => s.worker === currentWorker() && !s.administrativelyCleared && !s.administrativelyRetired && s.syncStatus !== "saved" && dateWithinPeriod(localDateKey(new Date(s.start)), period)).forEach(s => {
     const date = localDateKey(new Date(s.start));
     const summary = byDate[date] || emptyDailyTimeSummary(date);
     mergeCompletedTime(summary, s.start, s.end);
@@ -2463,7 +2484,7 @@ function buildOperationsGroups(absentWorkers) {
     notice: visibility.notice + " Server records only; pending records on other phones are not visible.", countKnown: visibility.countKnown, countLabel: visibility.countLabel});
   const phonePending = clockInSnapshot.filter(e=>e.shift.worker===currentWorker() && !CrewClockOutbox.startResolved(e))
     .map(e=>({worker:e.shift.worker,status:e.status==="attention"?"Phone only — Needs Attention":"Phone only — Pending Sync",statusClass:"pending",clockIn:e.shift.start,detail:e.shift.jobsite+" — "+(e.error || "not yet verified on server")}))
-    .concat(state.shifts.filter(e=>e.worker===currentWorker() && !e.administrativelyCleared && (e.syncStatus!=="saved" || e.recoveryPending)).map(e=>({worker:e.worker,status:e.attendanceConfirmed?syncLabel(e):"Phone save pending",statusClass:"pending",detail:e.error || e.jobsite})));
+    .concat(state.shifts.filter(e=>e.worker===currentWorker() && !e.administrativelyCleared && !e.administrativelyRetired && (e.syncStatus!=="saved" || e.recoveryPending)).map(e=>({worker:e.worker,status:e.attendanceConfirmed?syncLabel(e):"Phone save pending",statusClass:"pending",detail:e.error || e.jobsite})));
   if(phonePending.length)jobsiteGroups.push({jobsite:"Pending on this device",colour:"#a46b16",people:phonePending,notice:"These records are retained locally and are separate from the server counts."});
   const review = previousShiftReviewSectionV30();
   if (review.people.length || review.notice) jobsiteGroups.push({jobsite: review.title, colour: "#a46b16",
@@ -2959,14 +2980,15 @@ function renderJobsiteSelect(select, selectedValue, options = {}) {
 function syncStatusText() {
   if (offlineError) return "Needs Attention — " + offlineError;
   const rows = state.shifts.filter(s => s.worker === currentWorker());
-  const outstanding = rows.filter(s=>!s.attendanceConfirmed || s.recoveryPending);
+  const outstanding = rows.filter(s=>!s.administrativelyRetired && (!s.attendanceConfirmed || s.recoveryPending));
   if (outstanding.length) return syncLabel(outstanding.find(s=>s.syncStatus === "failed") || outstanding[0]);
-  return rows.length ? "Attendance Saved" : state.lastSync || "Ready";
+  return rows.some(s=>s.administrativelyRetired) ? "Historical work retired · originals retained" : rows.length ? "Attendance Saved" : state.lastSync || "Ready";
 }
 
 function crewScheduleStatusLabel(shift) {
   const report = shift.crewScheduleId ? state.scheduleReports.find((item) => item.id === shift.crewScheduleId) : null;
   if (!report) return "";
+  if (report.administrativelyRetired) return "Historical schedule work retired; original retained";
   if (report.syncStatus === "saved") return "Crew schedule saved";
   if (report.syncStatus === "failed") return `Crew schedule not synced: ${report.error || "Retry Saves"}`;
   if (report.syncStatus === "pending" || report.syncStatus === "waiting") return "Crew schedule pending";
@@ -3071,6 +3093,7 @@ function travelLabel(shift) {
 }
 
 function syncLabel(shift) {
+  if (shift.administrativelyRetired) return shift.attendanceConfirmed ? "Attendance Saved · Remaining historical work retired" : "Administratively Retired · Not submitted · original retained";
   if (shift.administrativelyCleared) return "Administratively Cleared · original retained";
   if (!shift.attendanceConfirmed) return shift.syncStatus === "failed" ? "Attendance Needs Attention" : "Attendance Pending Sync";
   const notes = [];
@@ -3083,6 +3106,7 @@ function syncLabel(shift) {
 }
 
 function syncClass(shift) {
+  if (shift.administrativelyRetired) return "retired";
   if (!shift.attendanceConfirmed) return shift.syncStatus === "failed" ? "failed" : "pending";
   if (shift.scheduleSyncStatus === "failed" || shift.cleanupSyncStatus === "failed") return "failed";
   if (shift.scheduleSyncStatus === "pending" || shift.cleanupSyncStatus === "pending") return "pending";
@@ -3246,22 +3270,23 @@ async function hydrateOutboxV30() {
   const entries = (await outbox.list()).sort((a,b) => Date.parse(a.shift.end) - Date.parse(b.shift.end));
   for (const entry of entries) {
     const components = CrewClockOutbox.components(entry);
-    const uiStatus = c => c.status === "saved" || c.status === "notRequired" ? "saved" : c.status === "attention" ? "failed" : "pending";
+    const uiStatus = c => c.status === "retired" ? "retired" : c.status === "saved" || c.status === "notRequired" ? "saved" : c.status === "attention" ? "failed" : "pending";
     const shift = { ...entry.shift, syncStatus:uiStatus(components.attendance),
+      administrativelyRetired:CrewClockOutbox.administrativelyRetired(entry),
       administrativelyCleared:CrewClockOutbox.administrativelyCleared(entry),scheduleCovered:!!entry.scheduleCoverage,
       scheduleSyncStatus:uiStatus(components.schedule), cleanupSyncStatus:uiStatus(components.cleanup),
-      recoveryPending:Object.values(components).some(c=>!["saved","notRequired"].includes(c.status)),
+      recoveryPending:Object.values(components).some(c=>!["saved","notRequired","retired"].includes(c.status)),
       recoveryNeedsAttention:Object.values(components).some(c=>c.status === "attention"),
       error: entry.error || "", submissionId: entry.receipt?.submissionId || "", attendanceConfirmed:CrewClockOutbox.attendanceConfirmed(entry) };
     state.shifts = state.shifts.filter(s => !(s.worker === shift.worker && s.id === shift.id));
     state.shifts.push(shift);
     if (shift.crewSchedule) {
       queueCrewScheduleReport({ ...shift.crewSchedule, syncStatus: shift.administrativelyCleared ? "cleared" : shift.scheduleSyncStatus,
-        administrativelyCleared:shift.administrativelyCleared,error: components.schedule.error || "" });
+        administrativelyCleared:shift.administrativelyCleared,administrativelyRetired:shift.administrativelyRetired,error: components.schedule.error || "" });
     }
     // Recover local side effects after a process was killed just after IndexedDB commit.
     if (state.activeShifts[shift.worker]?.id === shift.id) {
-      if (shift.administrativelyCleared) delete state.activeShifts[shift.worker];
+      if (shift.administrativelyCleared || shift.administrativelyRetired) delete state.activeShifts[shift.worker];
       else applyCompletedShiftSideEffects(shift);
     }
   }
@@ -3269,7 +3294,7 @@ async function hydrateOutboxV30() {
   clockInSnapshot = starts;
   for (const entry of starts) {
     const shift=entry.shift;
-    if (CrewClockOutbox.administrativelyCleared(entry)) {
+    if (CrewClockOutbox.administrativelyCleared(entry) || CrewClockOutbox.administrativelyRetired(entry)) {
       if (state.activeShifts[shift.worker]?.id === shift.id) delete state.activeShifts[shift.worker];
       continue;
     }
@@ -3330,8 +3355,8 @@ async function syncCompletedOutboxV30(manual = false, phase = "all", sessions = 
       }
     });
     await hydrateOutboxV30();
-    if (!state.shifts.some(s => s.worker === worker && !s.administrativelyCleared && s.syncStatus !== "saved") && !(await clockIns.list()).some(e=>e.shift.worker===worker&&!CrewClockOutbox.startResolved(e))) {
-      state.lastSync = "Saved to Payroll 2.0";
+    if (!state.shifts.some(s => s.worker === worker && !s.administrativelyCleared && !s.administrativelyRetired && s.syncStatus !== "saved") && !(await clockIns.list()).some(e=>e.shift.worker===worker&&!CrewClockOutbox.startResolved(e))) {
+      state.lastSync = state.shifts.some(s=>s.worker===worker&&s.administrativelyRetired) ? "Historical work retired; originals retained" : "Saved to Payroll 2.0";
       // Queue state is not evidence of a live server connection.
       if (serverVerifiedV30()) setConnection("ready", state.lastSync);
     }
@@ -3368,8 +3393,9 @@ function renderCompletedSyncPanelV30() {
   const summary = document.querySelector("#queueSummary");
   if (!summary) return;
   const rows = state.shifts.filter(s => s.worker === currentWorker());
-  const pending = rows.filter(s => !s.administrativelyCleared && (!s.attendanceConfirmed || s.recoveryPending));
+  const pending = rows.filter(s => !s.administrativelyCleared && !s.administrativelyRetired && (!s.attendanceConfirmed || s.recoveryPending));
   summary.textContent = offlineError ? "Needs Attention — " + offlineError : !offlineReady ? "Preparing safe local storage…" : pending.length ? `${syncLabel(pending.find(s=>s.syncStatus !== "saved") || pending[0])}. Original records retained. ${navigator.onLine === false ? "Will retry when connected." : "Automatic retry is enabled."}` : rows.some(s=>!s.administrativelyCleared) ? "Sync complete — all required attendance, cleanup and schedule acknowledgments verified." : rows.length ? "Historical sessions administratively cleared; originals retained." : "No clock-outs waiting to sync.";
+  if (!pending.length && rows.some(s=>s.administrativelyRetired) && !offlineError && offlineReady) summary.textContent = "No clock-outs waiting to sync. Historical pending work administratively retired; originals retained. Retired work was not newly submitted.";
   const retry = document.querySelector("#retryClockSavesButton");
   const syncing = !!clockSyncRunning;
   retry.disabled = !offlineReady || localCaptureBusy || navigator.onLine === false || syncing;
@@ -3467,6 +3493,80 @@ async function reconcileQueueDependencyV36(start, worker, token) {
   return true;
 }
 
+let retirementPolicyCheckV37 = null;
+async function retainHistoricalRetirementV37(dispositions) {
+  for (const proof of dispositions) CrewClockOutbox.verifyRetirement(proof,proof.immutable,proof.store);
+  return outbox.transaction(["entries","starts","meta"],"readwrite",(tx,done)=>{
+    for (const proof of dispositions) {
+      if (proof.store === "scheduleReports") {
+        tx.objectStore("meta").put({key:"retired-schedule:"+JSON.stringify([proof.worker,proof.immutable.report.id || proof.immutable.report.scheduleId]),value:proof});
+        continue;
+      }
+      const store=tx.objectStore(proof.store), key=JSON.stringify([proof.worker,proof.immutable.payload.clientShiftId]);
+      store.get(key).onsuccess=event=>{
+        const entry=event.target.result;
+        try {
+          if (!entry || CrewClockOutbox.stable(entry.immutable)!==CrewClockOutbox.stable(proof.immutable) || (entry.leaseUntil||0)>Date.now()) throw Error("Original changed or is being synchronized. Retirement deferred.");
+          CrewClockOutbox.verifyRetirement(proof,entry.immutable,proof.store);
+          if (CrewClockOutbox.administrativelyRetired(entry)) return;
+          // Preserve receipts, conflict flags, previous error and every original field.
+          entry.beforeRetirement={status:entry.status,error:entry.error||"",syncComponents:entry.syncComponents||null};
+          entry.administrativeRetirement=proof;
+          if (entry.status!=="saved") entry.status="retired";
+          entry.error="Historical unresolved work administratively retired; original retained.";
+          entry.nextAttempt=0;
+          store.put(entry);
+        } catch { tx.abort(); }
+      };
+    }
+    done(true);
+  });
+}
+async function restoreRetiredScheduleEvidenceV37() {
+  for (const report of state.scheduleReports || []) {
+    const proof=await outbox.meta("retired-schedule:"+JSON.stringify([report.worker,report.id]));
+    if (!proof) continue;
+    const original=report.retirementOriginal || Object.fromEntries(Object.entries(report).filter(([k])=>!["administrativeRetirement","administrativelyRetired"].includes(k)));
+    CrewClockOutbox.verifyRetirement(proof,{report:original},"scheduleReports");
+    report.retirementOriginal=original; report.administrativeRetirement=proof; report.administrativelyRetired=true;
+    if (report.syncStatus!=="saved") report.syncStatus="retired";
+  }
+}
+async function reconcileHistoricalRetirementV37(worker,token,wake=false) {
+  const same=()=>state.auth?.token===token&&currentWorker()===worker;
+  const prior=retirementPolicyCheckV37;
+  let policy=prior?.worker===worker&&prior.token===token ? prior.policy : null;
+  if (!prior || prior.worker!==worker || prior.token!==token || wake || Date.now()-prior.checkedAt>=300000) {
+    const data=await sendOutboxV30("reconcileHistoricalRetirement",{records:[]},worker,token);
+    if (!same()) return;
+    if (data.ok!==true || !Array.isArray(data.dispositions)) throw Error("Historical retirement policy could not be verified. Originals retained.");
+    policy=data.policy;
+    retirementPolicyCheckV37={worker,token,policy,checkedAt:Date.now()};
+  }
+  await restoreRetiredScheduleEvidenceV37();
+  if (!policy) return;
+  const eligible=p=>p && (p.worker||p.reportedBy)===worker && /^\d{4}-\d{2}-\d{2}$/.test(p.date||"") && p.date<=policy.cutoff;
+  const records=[];
+  for (const box of [clockIns,outbox]) for (const entry of await box.list()) {
+    if (!eligible(entry.immutable.payload) || CrewClockOutbox.administrativelyCleared(entry) || CrewClockOutbox.administrativelyRetired(entry)) continue;
+    if (box===outbox && !CrewClockOutbox.nextComponent(entry)) continue;
+    records.push({store:box.store,immutable:entry.immutable});
+  }
+  const ended=new Set((await outbox.list()).filter(e=>eligible(e.immutable.payload)).map(e=>e.shift.id));
+  for (const report of state.scheduleReports || []) if (eligible(report) && !ended.has(report.linkedShiftId) && !report.administrativelyRetired && !report.administrativelyCleared && report.syncStatus!=="saved") {
+    records.push({store:"scheduleReports",immutable:{report:JSON.parse(JSON.stringify(report))}});
+  }
+  for (let i=0;i<records.length;i+=10) {
+    if (!same() || localCaptureBusy) return;
+    const batch=records.slice(i,i+10);
+    const data=await sendOutboxV30("reconcileHistoricalRetirement",{records:batch},worker,token);
+    if (!same()) return;
+    if (data.ok!==true || !Array.isArray(data.dispositions) || data.dispositions.length!==batch.length) throw Error("Incomplete historical retirement acknowledgment. Originals retained.");
+    for (const [n,proof] of data.dispositions.entries()) CrewClockOutbox.verifyRetirement(proof,batch[n].immutable,batch[n].store);
+    await retainHistoricalRetirementV37(data.dispositions);
+  }
+  await restoreRetiredScheduleEvidenceV37();
+}
 async function syncOutbox(manual=false, wake=false) {
   if (!offlineReady||!state.auth||navigator.onLine===false) return;
   if (authExpiredV30() || recoveryV30.renewalWorker) {
@@ -3484,6 +3584,7 @@ async function syncOutbox(manual=false, wake=false) {
   syncFeedbackV36="";
   clockSyncRunning=(async()=>{
     try {
+      await reconcileHistoricalRetirementV37(worker,token,wake||manual);
       // Resume an interruption between the start disposition and the atomic
       // propagation to its retained completion before attempting any sends.
       const retainedEnds=await outbox.list();
@@ -3498,7 +3599,7 @@ async function syncOutbox(manual=false, wake=false) {
         if(state.auth?.token!==token||currentWorker()!==worker||navigator.onLine===false)break;
         const pending=(await clockIns.list()).filter(e=>e.immutable.payload.worker===worker&&!CrewClockOutbox.startResolved(e)).sort((a,b)=>Date.parse(a.shift.start)-Date.parse(b.shift.start))[0];
         if(pending){
-          const prior=(await clockIns.list()).filter(e=>e.shift.worker===worker&&!CrewClockOutbox.administrativelyCleared(e)&&e.shift.id!==pending.shift.id&&Date.parse(e.shift.start)<=Date.parse(pending.shift.start));
+          const prior=(await clockIns.list()).filter(e=>e.shift.worker===worker&&!CrewClockOutbox.administrativelyCleared(e)&&!CrewClockOutbox.administrativelyRetired(e)&&e.shift.id!==pending.shift.id&&Date.parse(e.shift.start)<=Date.parse(pending.shift.start));
           const ends=await outbox.list();
           const blocked=prior.some(e=>!ends.some(end=>end.shift.worker===worker&&end.shift.id===e.shift.id&&CrewClockOutbox.progressionConfirmed(end)));
           if(blocked){
@@ -3537,7 +3638,7 @@ async function syncOutbox(manual=false, wake=false) {
           if (manual || wake) {
             const ends=await outbox.list();
             const oldStarts=(await clockIns.list()).filter(e=>e.shift.worker===worker &&
-              !CrewClockOutbox.administrativelyCleared(e) && e.immutable.payload.date < todayKey() &&
+              !CrewClockOutbox.administrativelyCleared(e) && !CrewClockOutbox.administrativelyRetired(e) && e.immutable.payload.date < todayKey() &&
               !ends.some(end=>end.shift.worker===worker&&end.shift.id===e.shift.id&&CrewClockOutbox.progressionConfirmed(end)));
             for (const old of oldStarts.slice(0,5)) {
               try {
@@ -3693,10 +3794,10 @@ async function updateProtectionV30() {
   if(Object.values(state.activeShifts||{}).some(Boolean))return 'Finish the active shift and let it sync before updating.';
   if(pendingClockOutShiftId||pendingSwitchShiftId||pendingCrewScheduleShiftId||pendingRemoveAbsenceWorker)return 'Finish or cancel the open form before updating.';
   if([...document.querySelectorAll('dialog[open], [role="dialog"]')].some(node=>node.getClientRects().length&&getComputedStyle(node).visibility!=='hidden'))return 'Finish or cancel the open form before updating.';
-  if((state.scheduleReports||[]).some(r=>r.syncStatus&&r.syncStatus!=='saved'&&!r.administrativelyCleared))return 'A schedule report still needs synchronization.';
+  if((state.scheduleReports||[]).some(r=>r.syncStatus&&r.syncStatus!=='saved'&&!r.administrativelyCleared&&!r.administrativelyRetired))return 'A schedule report still needs synchronization.';
   const [ends,starts]=await Promise.all([outbox.list(),clockIns.list()]);
-  if([...ends,...starts].some(e=>e.status!=='saved'&&!CrewClockOutbox.administrativelyCleared(e)))return 'Pending Sync or Needs Attention records must be resolved before updating.';
-  if(starts.some(start=>!CrewClockOutbox.administrativelyCleared(start)&&!ends.some(end=>end.shift.id===start.shift.id&&end.shift.worker===start.shift.worker&&end.status==='saved')))return 'A locally stored shift has no saved clock-out yet.';
+  if([...ends,...starts].some(e=>e.status!=='saved'&&!CrewClockOutbox.administrativelyCleared(e)&&!CrewClockOutbox.administrativelyRetired(e)))return 'Pending Sync or Needs Attention records must be resolved before updating.';
+  if(starts.some(start=>!CrewClockOutbox.administrativelyCleared(start)&&!CrewClockOutbox.administrativelyRetired(start)&&!ends.some(end=>end.shift.id===start.shift.id&&end.shift.worker===start.shift.worker&&(end.status==='saved'||CrewClockOutbox.administrativelyRetired(end)))))return 'A locally stored shift has no saved clock-out yet.';
   const latest=localStorage.getItem(V30_UI_KEY);
   if(latest&&Object.values(JSON.parse(latest).activeShifts||{}).some(Boolean))return 'An active shift is stored on this device.';
   if(localCaptureBusy||clockSyncRunning||outbox.running||clockIns.running||Object.values(state.activeShifts||{}).some(Boolean))return 'A shift or save started. Update deferred.';
