@@ -1,4 +1,4 @@
-const APP_REVISION_V30 = "pga-crew-clock-v30-retirement-candidate-20261125-r1";
+const APP_REVISION_V30 = "pga-crew-clock-v38-performance-candidate-20261202-r3";
 /* Crew Clock V30: durable, immutable outbox. No authentication credentials stored here. */
 (function (root) {
   "use strict";
@@ -134,6 +134,8 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-retirement-candidate-20261125-r1";
           const row = e.target.result.filter(r => {
             if (excluded.has(r.key) || r.immutable.payload.worker !== worker || r.blocked || (r.leaseUntil || 0) > now) return false;
             if (this.store === "starts") return !Outbox.startResolved(r) && (manual || r.status !== "attention" || reconcileAttention) && (manual || r.nextAttempt <= now);
+            const predecessors=e.target.result.filter(p=>p.key!==r.key && p.immutable.payload.worker===worker && p.immutable.payload.nextOpenShift?.clientShiftId===r.immutable.payload.clientShiftId);
+            if (predecessors.length>1 || predecessors.some(p=>!Outbox.progressionConfirmed(p))) return false;
             const stage = Outbox.nextComponent(r, phase), component = stage && Outbox.components(r)[stage];
             return !!component && (manual || component.status !== "attention" || reconcileAttention) && (manual || component.nextAttempt <= now);
           }).sort((a, b) => a.capturedAt - b.capturedAt)[0];
@@ -364,13 +366,26 @@ const APP_REVISION_V30 = "pga-crew-clock-v30-retirement-candidate-20261125-r1";
           stage = entry.component;
           // Attendance proof is committed before any schedule request, UI callback or lease release.
           if (stage === "attendance" || stage === "cleanup") {
-            const data = await send(entry.probeOnly ? "reconcileShift" : "saveShift", { shift: clone(entry.immutable.payload), clientProtocol: 30, verifyOnly: entry.verifyOnly || !!entry.probeOnly, reconcileOnly: !!entry.probeOnly });
+            let data,validatedRecovery=false;
+            try {
+              data = await send(entry.probeOnly ? "reconcileShift" : "saveShift", { shift: clone(entry.immutable.payload), clientProtocol: 30, verifyOnly: entry.verifyOnly || !!entry.probeOnly, reconcileOnly: !!entry.probeOnly });
+            } catch(error) {
+              if (!entry.probeOnly || entry.verifyOnly || Outbox.attendanceConfirmed(entry) || error.code!=="MISSING_RECEIPT") throw error;
+              if (!(await this.owns(entry)) || options.canSend && !options.canSend(worker)) continue;
+              data = await send("recoverMissingCompletion",{shift:clone(entry.immutable.payload),clientProtocol:30});
+              validatedRecovery=true;
+            }
+            if (entry.probeOnly && data?.completionRecoveryRequired===true && !entry.verifyOnly) {
+              if (!(await this.owns(entry)) || options.canSend && !options.canSend(worker)) continue;
+              data=await send("recoverMissingCompletion",{shift:clone(entry.immutable.payload),clientProtocol:30});
+              validatedRecovery=true;
+            }
             receipt = Outbox.verifyShift(data, entry.immutable.payload);
             const components = Outbox.components(entry);
             components.attendance = {...components.attendance,status:"saved",error:"",nextAttempt:0};
             const cleanupOK = data.openShiftCleanup?.ok === true;
-            const patch = {receipt,attendanceVerifiedAt:entry.attendanceVerifiedAt || this.now(),syncComponents:components,
-              scheduleVerifyOnly:entry.scheduleVerifyOnly === true || !!entry.probeOnly || data.reconciliation?.scheduleVerifyOnly === true};
+            const patch = {receipt,attendanceVerifiedAt:entry.attendanceVerifiedAt || this.now(),syncComponents:components,probeOnly:validatedRecovery ? false : entry.probeOnly,
+              scheduleVerifyOnly:entry.scheduleVerifyOnly === true || (!!entry.probeOnly && !validatedRecovery) || data.reconciliation?.scheduleVerifyOnly === true};
             if (cleanupOK) {
               patch.cleanupProof = {...clone(data.openShiftCleanup),submissionId:receipt.submissionId};
               components.cleanup = {...components.cleanup,status:"saved",error:"",nextAttempt:0,verifiedAt:this.now()};
@@ -574,6 +589,8 @@ let bootstrapLoading = false;
 let bootstrapRequestToken = null;
 let bootstrapRequestOwner = null;
 let bootstrapRequestPromise = null;
+let connectionRequestV38 = null;
+const CATALOG_REFRESH_MS_V38 = 300000;
 let attendanceVisibilityV30 = {scope: "", snapshot: null, reviews: null};
 let switchShiftProof = null;
 let loginRequestOwner = null;
@@ -656,7 +673,14 @@ async function apiPost(action, payload = {}, readOptions = {}) {
   const boundedRead = ["login", "bootstrap", "myHours"].includes(action) && readOptions.boundedRead === true;
   try {
     const response = await apiFetch(CONFIG.apiUrl, { method: "POST", body }, boundedRead ? 60000 : 20000, boundedRead);
-    return boundedRead ? response : await parseApiResponse(response);
+    const data = boundedRead ? response : await parseApiResponse(response);
+    if (action!=="login" && payload.token && payload.token===state.auth?.token && data?.ok===true && !recoveryV30.renewalWorker) {
+      // Connectivity proof is not an attendance receipt and never renews the offline grant.
+      recoveryV30.token=payload.token;recoveryV30.verifiedAt=Date.now();recoveryV30.error="";
+      if (state.lastSync==="Connection failed") state.lastSync="Connection restored — local records retained";
+      renderRecoveryV30();setConnection("ready","Connected to Payroll 2.0");
+    }
+    return data;
   } catch (error) {
     // Late responses from an older sign-in must not invalidate the current employee.
     if (payload.token && payload.token === state.auth?.token) recoveryFailureV30(error);
@@ -836,6 +860,7 @@ async function performBootstrapV30(options = {}) {
   try {
     const data = await readOnlyRequestV30("bootstrap", { token: requestToken, reconcileActiveSessionId: state.activeShifts?.[requestWorker]?.id || "" }, sameEmployee);
     if(!sameEmployee())return;
+    rememberPolicyV38(data,requestWorker,requestToken);
     markOperationsReadV30("success",requestWorker,requestToken,data);
     payroll = {
       employees: arrayOrEmpty(data.employees),
@@ -979,7 +1004,38 @@ function refreshOperationsIfOpen() {
   const connectionDue = recoveryV30.token !== state.auth.token || !!recoveryV30.error
     || Date.now() - recoveryV30.verifiedAt >= OPERATIONS_REFRESH_MS;
   // Reuse the existing 30-second timer; never relax the 90-second verification guard.
-  if (managerView || connectionDue) void loadBootstrap({ quiet: true });
+  if (clockSyncRunning) return;
+  if (managerView || !payroll.loadedAt || Date.now()-Date.parse(payroll.loadedAt)>=CATALOG_REFRESH_MS_V38) void loadBootstrap({quiet:true});
+  else if (connectionDue) void refreshConnectionV38();
+}
+
+function rememberPolicyV38(data,worker,token) {
+  if (state.auth?.token!==token || currentWorker()!==worker || !Object.hasOwn(data,"retirementPolicy")) return;
+  const policy=data.retirementPolicy;
+  if (policy && (policy.worker!==worker || !/^\d{4}-\d{2}-\d{2}$/.test(policy.cutoff||"") || !policy.policyId)) throw Error("Invalid retirement policy response. Originals retained.");
+  retirementPolicyCheckV37={worker,token,policy,checkedAt:Date.now()};
+}
+
+function refreshConnectionV38() {
+  if (!state.auth || navigator.onLine===false || authExpiredV30() || recoveryV30.renewalWorker) return Promise.resolve();
+  if (connectionRequestV38?.token===state.auth.token) return connectionRequestV38.promise;
+  const token=state.auth.token,worker=currentWorker(),owner={token};
+  owner.promise=(async()=>{
+    try {
+      const data=await apiPost("connectionStatus",{token});
+      if (state.auth?.token!==token || currentWorker()!==worker) return;
+      if (data.worker!==worker) throw Error("Connection identity mismatch. Originals retained.");
+      rememberPolicyV38(data,worker,token);
+      recoveryV30.token=token;recoveryV30.verifiedAt=Date.now();recoveryV30.error="";
+      renderRecoveryV30();setConnection("ready","Connected to Payroll 2.0");
+    } catch(error) {
+      if (state.auth?.token===token && currentWorker()===worker) {
+        recoveryFailureV30(error);setConnection("error",error.message);
+      }
+    } finally { if(connectionRequestV38===owner)connectionRequestV38=null;render(); }
+  })();
+  connectionRequestV38=owner;
+  return owner.promise;
 }
 
 function showLogin(message) {
@@ -1236,14 +1292,15 @@ async function toggleClock() {
   const capturedStart = new Date().toISOString();
   localCaptureBusy = true; render();
   try {
-    if (navigator.onLine === false && (!offlineClockInAllowedV30() || await tokenDigestV30(token) !== offlineClockInGrant.tokenDigest)) throw new Error("Offline clock-in needs a recent successful sign-in and jobsite download for this employee. Reconnect first.");
+    if (authExpiredV30() || recoveryV30.renewalWorker) throw new Error("Renew sign-in before recording a new clock-in. Originals retained.");
+    if (!serverVerifiedV30() && (!offlineClockInAllowedV30() || await tokenDigestV30(token) !== offlineClockInGrant.tokenDigest)) throw new Error("Local clock-in needs a recent successful sign-in and jobsite download for this employee. Reconnect first.");
     if (currentWorker() !== worker || state.auth?.token !== token) throw new Error("Sign-in changed. Clock-in was not recorded.");
     const shift = {id:newId(),worker,jobsite:selected.jobsite,start:capturedStart,deviceId:state.deviceId,requiresClockInReceipt:true};
     await clockIns.enqueue(shift,clockInPayloadV30(shift));
     state.activeShifts[worker] = shift;
     await hydrateOutboxV30();
     saveState();
-    state.lastSync = "Pending Sync — clock-in recorded on this device";
+    state.lastSync = "Saved on Device — clock-in awaiting server verification";
     showToast(state.lastSync);
     render();
     void syncOutbox(false,true);
@@ -1301,7 +1358,7 @@ async function completeClockOut(current, lunch, crewSchedule) {
     closeCrewScheduleDialog();
     applyCompletedShiftSideEffects(completed);
     await hydrateOutboxV30();
-    state.lastSync = "Pending Sync — clock-out recorded on this device";
+    state.lastSync = "Saved on Device — clock-out awaiting server verification";
     saveState();
     showToast(state.lastSync);
     if (navigator.onLine === false) setConnection("error", "Offline — clock-out recorded locally. Pending Sync.");
@@ -1594,12 +1651,15 @@ async function switchJobsite() {
   completed.nextOpenShift = { id: newId(), worker: currentWorker(), jobsite: nextJobsite, start: now, travelFrom: current.jobsite };
   localCaptureBusy = true;
   try {
+    const worker=currentWorker(),token=state.auth.token;
+    if (!serverVerifiedV30() && (!offlineClockInAllowedV30() || await tokenDigestV30(token)!==offlineClockInGrant.tokenDigest)) throw Error("Reconnect before switching jobsites. Originals retained.");
+    if (currentWorker()!==worker || state.auth?.token!==token) throw Error("Sign-in changed. Transfer was not recorded.");
     await outbox.enqueue(completed, toSubmissionPayload(completed));
     applyCompletedShiftSideEffects(completed);
     closeSwitchDialog();
     await hydrateOutboxV30();
     saveState();
-    showToast("Transfer recorded locally — Pending Sync");
+    showToast("Saved on Device — transfer awaiting server verification");
     void syncOutbox(false,true);
   } catch (error) { storageFailureV30(error); }
   finally { localCaptureBusy = false; render(); }
@@ -2070,6 +2130,7 @@ function clockOutDisplay(summary) {
 }
 
 function switchJobsiteReady() {
+  if (offlineReady && !localCaptureBusy && !authExpiredV30() && !recoveryV30.renewalWorker && currentActiveShift() && offlineClockInAllowedV30()) return true;
   if (!offlineReady || localCaptureBusy || !state.auth?.token || !serverVerifiedV30() || !apiReady() || !payroll.jobsites.length) return false;
   if (clockConnectionStatus().state === "ready") return true;
   // A quiet refresh may reuse recent server proof, never an unverified/offline start.
@@ -3095,14 +3156,14 @@ function travelLabel(shift) {
 function syncLabel(shift) {
   if (shift.administrativelyRetired) return shift.attendanceConfirmed ? "Attendance Saved · Remaining historical work retired" : "Administratively Retired · Not submitted · original retained";
   if (shift.administrativelyCleared) return "Administratively Cleared · original retained";
-  if (!shift.attendanceConfirmed) return shift.syncStatus === "failed" ? "Attendance Needs Attention" : "Attendance Pending Sync";
+  if (!shift.attendanceConfirmed) return shift.syncStatus === "failed" ? "Attendance Needs Attention" : "Saved on Device · Awaiting server verification";
   const notes = [];
   if (shift.scheduleSyncStatus === "failed") notes.push("Crew Schedule Needs Review");
   else if (shift.scheduleSyncStatus === "pending") notes.push("Crew Schedule Pending");
   if (shift.cleanupSyncStatus === "failed") notes.push("Session Cleanup Needs Review");
   else if (shift.cleanupSyncStatus === "pending") notes.push("Session Cleanup Pending");
   if (shift.scheduleCovered) notes.push("Schedule Covered by Management");
-  return "Attendance Saved" + (notes.length ? " · " + notes.join(" · ") : "");
+  return "Server Verified · Attendance Saved" + (notes.length ? " · " + notes.join(" · ") : "");
 }
 
 function syncClass(shift) {
@@ -3263,7 +3324,8 @@ async function initializeOffline() {
   offlineReady = true;
   render();
   if (state.auth) {
-    await Promise.all([syncOutbox(false,true), loadBootstrap()]);
+    void syncOutbox(false,true);
+    void loadBootstrap({quiet:true});
   }
 }
 async function hydrateOutboxV30() {
@@ -3373,7 +3435,11 @@ function resumeOfflineSync() {
   recoveryV30.resume = (async () => {
     if (navigator.onLine === false) { setConnection("error", "Offline — local records retained."); return; }
     if (!offlineReady || !state.auth) return;
-    await Promise.all([syncOutbox(false,true), loadBootstrap({quiet:true})]);
+    await syncOutbox(false,true);
+    if (!clockSyncRunning) {
+      if (!payroll.loadedAt || Date.now()-Date.parse(payroll.loadedAt)>=CATALOG_REFRESH_MS_V38) await loadBootstrap({quiet:true});
+      else if (!serverVerifiedV30()) await refreshConnectionV38();
+    }
     refreshMyHoursFromAppResume();
   })().finally(() => { recoveryV30.resume = null; });
   return recoveryV30.resume;
@@ -3445,7 +3511,7 @@ function clockInPayloadV30(shift) {
 function renderSyncPanelV30() {
   renderCompletedSyncPanelV30();
   const feedback=document.querySelector("#queueSummary");
-  if (feedback && clockSyncRunning) feedback.textContent="Syncing — checking server acknowledgments."+(feedback.textContent.startsWith("Sync complete") ? "" : " "+feedback.textContent);
+  if (feedback && clockSyncRunning) feedback.textContent="Synchronizing — checking server acknowledgments."+(feedback.textContent.startsWith("Sync complete") ? "" : " "+feedback.textContent);
   if (feedback && syncFeedbackV36) feedback.textContent=syncFeedbackV36+" "+feedback.textContent;
   const pending=clockInSnapshot.filter(e=>e.shift.worker===currentWorker()&&!CrewClockOutbox.startResolved(e));
   if(!pending.length)return;
@@ -3584,7 +3650,13 @@ async function syncOutbox(manual=false, wake=false) {
   syncFeedbackV36="";
   clockSyncRunning=(async()=>{
     try {
-      await reconcileHistoricalRetirementV37(worker,token,wake||manual);
+      const starts=await clockIns.list(),ends=await outbox.list();
+      const pending=starts.some(e=>e.shift.worker===worker&&!CrewClockOutbox.startResolved(e))
+        || ends.some(e=>e.shift.worker===worker&&CrewClockOutbox.nextComponent(e))
+        || ((wake||manual) && starts.some(e=>e.shift.worker===worker&&!CrewClockOutbox.administrativelyCleared(e)&&!CrewClockOutbox.administrativelyRetired(e)&&e.immutable.payload.date<todayKey()&&!ends.some(end=>end.shift.worker===worker&&end.shift.id===e.shift.id&&CrewClockOutbox.progressionConfirmed(end))))
+        || (state.scheduleReports||[]).some(r=>r.worker===worker&&!r.administrativelyRetired&&!r.administrativelyCleared&&r.syncStatus!=="saved");
+      if (!pending) return;
+      await reconcileHistoricalRetirementV37(worker,token,manual);
       // Resume an interruption between the start disposition and the atomic
       // propagation to its retained completion before attempting any sends.
       const retainedEnds=await outbox.list();

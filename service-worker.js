@@ -1,5 +1,5 @@
 /* Production static shell only. No payroll data, authentication tokens or credentials. */
-const REVISION = "pga-crew-clock-v30-retirement-candidate-20261125-r1";
+const REVISION = "pga-crew-clock-v38-performance-candidate-20261202-r3";
 const CACHE = REVISION;
 const PREFIX = 'pga-crew-clock-v30-';
 const BASE = new URL('./', self.registration.scope);
